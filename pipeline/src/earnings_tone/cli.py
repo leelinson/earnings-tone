@@ -92,6 +92,9 @@ def cmd_feed_update(a):
         stats = feed.update(state, uni, av.Client(key, budget=a.budget), nlp.FinBert(),
                             features.load_lm_from_pysentiment2())
         print("Alpha Vantage:", stats)
+        if stats.get("error"):
+            # Scores so far are still saved below; flag the run without failing it.
+            print(f"::warning::Feed stopped early: {stats['error']}")
     else:
         print("No ALPHAVANTAGE_API_KEY (free key: https://www.alphavantage.co/support/#api-key): "
               "skipping new transcripts, refreshing reactions and site data only")

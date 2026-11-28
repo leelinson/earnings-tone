@@ -14,7 +14,8 @@ State lives in one folder (kept as a release asset by the workflow). It holds de
 scores and short excerpts only, never transcript text:
   calls.parquet     one row per scored call
   earnings.parquet  Alpha Vantage EARNINGS rows per company (report dates, EPS surprise)
-  attempts.json     transcript requests that came back empty, so they are retried later
+  attempts.json     transcript requests that came back empty or for the wrong quarter,
+                    so they are retried later (waits double: 2, 4, then 8 days)
 """
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ from . import features, nlp, prices
 FEED_START = pd.Timestamp("2025-01-01")  # calls before this come from the Hugging Face history
 RECENT_DAYS = 10            # a report this recent is "new" and jumps the queue
 EARNINGS_STALE_DAYS = 30    # refetch EARNINGS at least this often
-RETRY_DAYS = 2              # wait between tries when a transcript is not posted yet
+RETRY_DAYS = 2              # first wait when a transcript is not posted yet; doubles each try
 MAX_TRIES = 4
 HISTORY_MIN = 4             # own-history z-scores need this many earlier calls
 
@@ -59,6 +60,11 @@ class State:
         d = Path(d)
         rd = lambda n: pd.read_parquet(d / n) if (d / n).exists() else pd.DataFrame()
         att = json.loads((d / "attempts.json").read_text()) if (d / "attempts.json").exists() else {}
+        for a in att.values():
+            # Wrong-quarter answers used to be final. Alpha Vantage can serve an older call
+            # before the new one is posted, so they are now retried: give old ones one more go.
+            if str(a.get("status", "")).startswith("label_mismatch") and a.get("tries", 0) >= MAX_TRIES:
+                a["tries"] = MAX_TRIES - 1
         return cls(rd("calls.parquet"), rd("earnings.parquet"), att)
 
     def save(self, d: str | Path) -> None:
@@ -85,6 +91,10 @@ def score_transcript(t, scorer, lexicon, extra: dict) -> dict:
     return row
 
 
+def retry_wait(tries: int) -> pd.Timedelta:
+    return pd.Timedelta(days=RETRY_DAYS * 2 ** max(tries - 1, 0))
+
+
 def _due_quarters(state: State, ticker: str, today: pd.Timestamp) -> list[dict]:
     """Reported quarters since FEED_START with no scored call yet, newest first."""
     e = state.earnings
@@ -98,7 +108,7 @@ def _due_quarters(state: State, ticker: str, today: pd.Timestamp) -> list[dict]:
         a = state.attempts.get(f"{ticker}|{r['fiscal_quarter']}", {})
         if a.get("tries", 0) >= MAX_TRIES:
             continue
-        if a.get("last") and today - pd.Timestamp(a["last"]) < pd.Timedelta(days=RETRY_DAYS):
+        if a.get("last") and today - pd.Timestamp(a["last"]) < retry_wait(a.get("tries", 1)):
             continue
         out.append(r)
     return out
@@ -127,14 +137,66 @@ def plan(state: State, uni: pd.DataFrame, today: pd.Timestamp) -> list[str]:
 
 def update(state: State, uni: pd.DataFrame, client: av.Client, scorer, lexicon,
            today: pd.Timestamp | None = None, log=print, anchors: dict | None = None) -> dict:
+    """Spend the request budget in two passes over `plan` order: first each company's newest
+    unscored quarter (so every company's latest call shows up soon), then older backfill.
+
+    Stops cleanly when the budget runs out or a request keeps failing; whatever was scored
+    before that is kept, so the caller can still save state.
+    """
     today = (today or pd.Timestamp.now(tz="America/New_York").tz_localize(None)).normalize()
     anchors = av.load_anchors() if anchors is None else anchors
-    new_rows = []
     stats = {"earnings_fetched": 0, "transcripts_fetched": 0, "transcripts_empty": 0,
-             "label_mismatch": 0, "scored": 0}
+             "label_mismatch": 0, "no_qa": 0, "scored": 0}
     yahoo_last = dict(zip(uni["ticker"], uni["earnings_at"]))
+    order = plan(state, uni, today)
+
+    def fail(key: str, status: str | None = None, final: bool = False) -> None:
+        a = state.attempts.get(key, {})
+        rec = {"tries": MAX_TRIES if final else a.get("tries", 0) + 1, "last": str(today.date())}
+        if status:
+            rec["status"] = status
+        state.attempts[key] = rec
+
+    def fetch(ticker: str, r: dict) -> None:
+        key = f"{ticker}|{r['fiscal_quarter']}"
+        entries = client.transcript(ticker, r["fiscal_quarter"])
+        stats["transcripts_fetched"] += 1
+        if entries and not av.label_agrees(r["fiscal_quarter"], entries):
+            # The opening names another quarter (often last year's call, served before the
+            # new one is posted): never store it, try again later.
+            said = av.stated_quarter(entries)
+            fail(key, f"label_mismatch: says {said}")
+            stats["label_mismatch"] += 1
+            log(f"  {key}: transcript names {said}, will retry")
+            return
+        after_close = r.get("report_time") != "pre-market"
+        t = av.to_transcript(ticker, r["report_date"], after_close, entries) if entries else None
+        if t is None or not t.qa_pairs():
+            if entries:
+                # A transcript with no analyst Q&A (e.g. Netflix's interview format) will not change.
+                fail(key, "no_qa", final=True)
+                stats["no_qa"] += 1
+                log(f"  {key}: transcript has no Q&A, not retried")
+            else:
+                fail(key)
+                stats["transcripts_empty"] += 1
+                log(f"  {key}: no transcript yet")
+            return
+        state.attempts.pop(key, None)
+        row = score_transcript(t, scorer, lexicon, {
+            "source": "alphavantage", "fiscal_quarter": r["fiscal_quarter"],
+            "report_time": r.get("report_time"), "surprise_pct": r.get("surprise_pct"),
+            "reported_eps": r.get("reported_eps"), "estimated_eps": r.get("estimated_eps"),
+            "av_sentiment": t.meta.get("av_sentiment"),
+        })
+        # Add at once so pass 2 sees it (and a later failure cannot lose it).
+        add = pd.DataFrame([row])
+        state.calls = pd.concat([state.calls, add], ignore_index=True) if not state.calls.empty else add
+        stats["scored"] += 1
+        log(f"  {key}: scored ({row['fb_qa_n_sent']} answer sentences)")
+
     try:
-        for ticker in plan(state, uni, today):
+        for ticker in order:  # pass 1: fresh EARNINGS where needed, then the newest quarter
             last = yahoo_last.get(ticker)
             last = None if last is None or pd.isna(last) else pd.Timestamp(last)
             if _earnings_stale(state, ticker, last, today):
@@ -145,40 +207,16 @@ def update(state: State, uni: pd.DataFrame, client: av.Client, scorer, lexicon,
                     e["fetched"] = today
                     keep = state.earnings[state.earnings["ticker"] != ticker] if not state.earnings.empty else state.earnings
                     state.earnings = pd.concat([keep, e], ignore_index=True)
+            for r in _due_quarters(state, ticker, today)[:1]:
+                fetch(ticker, r)
+        for ticker in order:  # pass 2: older quarters, largest companies first
             for r in _due_quarters(state, ticker, today):
-                key = f"{ticker}|{r['fiscal_quarter']}"
-                entries = client.transcript(ticker, r["fiscal_quarter"])
-                stats["transcripts_fetched"] += 1
-                if entries and not av.label_agrees(r["fiscal_quarter"], entries):
-                    # The opening names another quarter: our label is off, so never store it.
-                    state.attempts[key] = {"tries": MAX_TRIES, "last": str(today.date()),
-                                           "status": f"label_mismatch: says {av.stated_quarter(entries)}"}
-                    stats["label_mismatch"] += 1
-                    log(f"  {key}: transcript names {av.stated_quarter(entries)}, skipped")
-                    continue
-                after_close = r.get("report_time") != "pre-market"
-                t = av.to_transcript(ticker, r["report_date"], after_close, entries) if entries else None
-                if t is None or not t.qa_pairs():
-                    a = state.attempts.get(key, {})
-                    state.attempts[key] = {"tries": a.get("tries", 0) + 1, "last": str(today.date())}
-                    stats["transcripts_empty"] += 1
-                    log(f"  {key}: no usable transcript yet")
-                    continue
-                state.attempts.pop(key, None)
-                row = score_transcript(t, scorer, lexicon, {
-                    "source": "alphavantage", "fiscal_quarter": r["fiscal_quarter"],
-                    "report_time": r.get("report_time"), "surprise_pct": r.get("surprise_pct"),
-                    "reported_eps": r.get("reported_eps"), "estimated_eps": r.get("estimated_eps"),
-                    "av_sentiment": t.meta.get("av_sentiment"),
-                })
-                new_rows.append(row)
-                stats["scored"] += 1
-                log(f"  {key}: scored ({row['fb_qa_n_sent']} answer sentences)")
+                fetch(ticker, r)
     except av.BudgetExhausted as e:
         log(f"Stopping: {e}")
-    if new_rows:
-        add = pd.DataFrame(new_rows)
-        state.calls = pd.concat([state.calls, add], ignore_index=True) if not state.calls.empty else add
+    except Exception as e:  # noqa: BLE001 - a network failure must not lose the day's scores
+        stats["error"] = f"{type(e).__name__}: {e}"[:300]
+        log(f"Stopping early after an error: {stats['error']}")
     stats["requests_used"] = client.used
     return stats
 
