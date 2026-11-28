@@ -126,19 +126,83 @@ def test_label_agrees_with_transcript_opening(text, label, ok):
     assert av.label_agrees(label, [{"content": text}]) is ok
 
 
-def test_mismatched_transcript_is_never_stored():
-    entries = [dict(ENTRIES[0], content="Welcome to the fourth quarter fiscal 2025 call.")] + ENTRIES[1:]
-    class Wrong(FakeAV):
-        def __call__(self, url):
-            out = json.loads(super().__call__(url))
-            if "transcript" in out:
-                out["transcript"] = entries
-            return json.dumps(out)
+class Serves(FakeAV):
+    """FakeAV whose transcripts are replaced by `entries` (or by nothing)."""
+    def __init__(self, entries, **kw):
+        super().__init__(**kw)
+        self.entries = entries
+
+    def __call__(self, url):
+        out = json.loads(super().__call__(url))
+        if "transcript" in out:
+            out["transcript"] = self.entries
+        return json.dumps(out)
+
+
+def test_mismatched_transcript_is_never_stored_and_is_retried():
+    wrong = [dict(ENTRIES[0], content="Welcome to the fourth quarter fiscal 2025 call.")] + ENTRIES[1:]
     state = feed.State()
-    stats = feed.update(state, uni(["AAA"]), av.Client("k", budget=2, min_interval=0, opener=Wrong()), fake_scorer, LEX,
-                        today=TODAY, log=lambda *_: None, anchors={})
+    run = lambda opener, day: feed.update(state, uni(["AAA"]), av.Client("k", budget=2, min_interval=0, opener=opener),
+                                          fake_scorer, LEX, today=TODAY + pd.Timedelta(days=day),
+                                          log=lambda *_: None, anchors={})
+    stats = run(Serves(wrong), 0)
     assert stats["label_mismatch"] == 1 and state.calls.empty
-    assert state.attempts["AAA|2025Q2"]["tries"] == feed.MAX_TRIES
+    assert state.attempts["AAA|2025Q2"]["tries"] == 1
+    assert state.attempts["AAA|2025Q2"]["status"].startswith("label_mismatch")
+    # Once the right call is posted, the retry scores it.
+    run(FakeAV(), 2)
+    assert "2025Q2" in set(state.calls["fiscal_quarter"]) and "AAA|2025Q2" not in state.attempts
+
+
+def test_old_final_mismatches_get_another_try(tmp_path):
+    feed.State(attempts={"AAA|2025Q2": {"tries": feed.MAX_TRIES, "last": "2025-07-30", "status": "label_mismatch: says (4, None)"},
+                         "BBB|2025Q2": {"tries": feed.MAX_TRIES, "last": "2025-07-30"}}).save(tmp_path)
+    att = feed.State.load(tmp_path).attempts
+    assert att["AAA|2025Q2"]["tries"] == feed.MAX_TRIES - 1 and att["BBB|2025Q2"]["tries"] == feed.MAX_TRIES
+
+
+def test_transcript_without_qa_is_not_retried():
+    prepared_only = ENTRIES[:3]
+    state = feed.State()
+    stats = feed.update(state, uni(["AAA"]), av.Client("k", budget=2, min_interval=0, opener=Serves(prepared_only)),
+                        fake_scorer, LEX, today=TODAY, log=lambda *_: None, anchors={})
+    assert stats["no_qa"] == 1 and state.attempts["AAA|2025Q2"]["tries"] == feed.MAX_TRIES
+
+
+def test_retry_waits_double():
+    assert [feed.retry_wait(n).days for n in (1, 2, 3)] == [2, 4, 8]
+    state = feed.State()
+    fake = FakeAV(missing={("AAA", "2025Q2")})
+    for day in range(0, 15):
+        feed.update(state, uni(["AAA"]), av.Client("k", budget=25, min_interval=0, opener=fake), fake_scorer, LEX,
+                    today=TODAY + pd.Timedelta(days=day), log=lambda *_: None, anchors={})
+    tries = [c for c in fake.calls if c == ("EARNINGS_CALL_TRANSCRIPT", "AAA", "2025Q2")]
+    assert len(tries) == feed.MAX_TRIES  # days 0, 2, 6 and 14
+
+
+def test_network_errors_are_retried_then_stop_without_losing_scores():
+    class Flaky(FakeAV):
+        def __init__(self, fail_on):
+            super().__init__()
+            self.fail_on, self.n = fail_on, 0
+
+        def __call__(self, url):
+            self.n += 1
+            if self.n in self.fail_on:
+                raise OSError("Connection reset by peer")
+            return super().__call__(url)
+
+    # One dropped connection is retried transparently.
+    state = feed.State()
+    stats = feed.update(state, uni(["AAA"]), av.Client("k", budget=4, min_interval=0, backoff=0, opener=Flaky({2})),
+                        fake_scorer, LEX, today=TODAY, log=lambda *_: None, anchors={})
+    assert stats["scored"] == 3 and "error" not in stats
+    # A request that keeps failing stops the run, but earlier scores are kept.
+    state = feed.State()
+    stats = feed.update(state, uni(["AAA"]), av.Client("k", budget=4, min_interval=0, backoff=0,
+                                                       opener=Flaky({3, 4, 5})),
+                        fake_scorer, LEX, today=TODAY, log=lambda *_: None, anchors={})
+    assert stats["scored"] == 1 and len(state.calls) == 1 and "Connection reset" in stats["error"]
 
 
 def test_to_transcript_labels_sections_and_roles():
@@ -161,9 +225,10 @@ def test_update_scores_new_and_backfill_and_respects_budget():
     state = feed.State()
     client = av.Client("k", budget=8, min_interval=0, opener=fake)
     stats = feed.update(state, uni(), client, fake_scorer, LEX, today=TODAY, log=lambda *_: None)
-    # AAA reported 3 days ago so goes first: EARNINGS then newest quarter first.
-    assert fake.calls[:4] == [("EARNINGS", "AAA", None), ("EARNINGS_CALL_TRANSCRIPT", "AAA", "2025Q2"),
-                              ("EARNINGS_CALL_TRANSCRIPT", "AAA", "2025Q1"), ("EARNINGS_CALL_TRANSCRIPT", "AAA", "2024Q4")]
+    # AAA reported 3 days ago so goes first. Every company's newest quarter comes before backfill.
+    T = "EARNINGS_CALL_TRANSCRIPT"
+    assert fake.calls == [("EARNINGS", "AAA", None), (T, "AAA", "2025Q2"), ("EARNINGS", "BBB", None), (T, "BBB", "2025Q2"),
+                          (T, "AAA", "2025Q1"), (T, "AAA", "2024Q4"), (T, "BBB", "2025Q1"), (T, "BBB", "2024Q4")]
     assert stats["requests_used"] == 8 and stats["scored"] == 5 and stats["transcripts_empty"] == 1
     assert state.attempts["BBB|2025Q2"]["tries"] == 1
     row = state.calls.iloc[0]

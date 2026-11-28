@@ -29,9 +29,14 @@ class BudgetExhausted(Exception):
     """The day's request budget is spent, or Alpha Vantage reports its rate limit."""
 
 
+NETWORK_TRIES = 3
+NETWORK_BACKOFF = 10.0  # seconds before the 2nd try; doubled before the 3rd
+
+
 class Client:
-    def __init__(self, api_key: str, budget: int = 25, min_interval: float = 12.5, opener=None):
-        self.key, self.budget, self.min_interval = api_key, budget, min_interval
+    def __init__(self, api_key: str, budget: int = 25, min_interval: float = 12.5, opener=None,
+                 backoff: float = NETWORK_BACKOFF):
+        self.key, self.budget, self.min_interval, self.backoff = api_key, budget, min_interval, backoff
         self.used = 0
         self._last = 0.0
         self._open = opener or (lambda url: urllib.request.urlopen(url, timeout=60).read())
@@ -49,7 +54,7 @@ class Client:
         url = f"{BASE}?{urllib.parse.urlencode({**params, 'apikey': self.key})}"
         self._last = time.monotonic()
         self.used += 1
-        data = json.loads(self._open(url))
+        data = json.loads(self._fetch(url))
         # Limits come back as HTTP 200 with a single "Information" or "Note" message.
         msg = data.get("Information") or data.get("Note") if isinstance(data, dict) else None
         if msg and len(data) == 1:
@@ -57,6 +62,16 @@ class Client:
         if isinstance(data, dict) and "Error Message" in data:
             raise ValueError(data["Error Message"])
         return data
+
+    def _fetch(self, url: str):
+        """One request, retried on dropped connections and timeouts (OSError covers URLError)."""
+        for k in range(NETWORK_TRIES):
+            try:
+                return self._open(url)
+            except OSError:
+                if k == NETWORK_TRIES - 1:
+                    raise
+                time.sleep(self.backoff * 2 ** k)
 
     def earnings(self, symbol: str, anchor: tuple[pd.Timestamp, str] | None = None) -> pd.DataFrame:
         return parse_earnings(self.get(function="EARNINGS", symbol=symbol), anchor)
